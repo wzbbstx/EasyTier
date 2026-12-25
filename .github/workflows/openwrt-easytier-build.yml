@@ -1,0 +1,348 @@
+name: Build EasyTier Packages (OpenWrt / ImmortalWrt)
+
+on:
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: '编译目标（逗号分隔）：ow25-apk,ow25-ipk,iw24-ipk,iwsnap-apk'
+        required: true
+        default: 'ow25-apk,ow25-ipk,iw24-ipk,iwsnap-apk'
+        type: string
+      archs:
+        description: '架构（逗号分隔，all=全部预设架构）'
+        required: true
+        default: 'x86_64,aarch64_generic,aarch64_cortex-a53,aarch64_cortex-a72,arm_cortex-a7_neon-vfpv4,mipsel_24kc,mips_24kc'
+        type: string
+      openwrt_version:
+        description: 'OpenWrt 25.12.x 版本号（如 25.12.6）'
+        required: true
+        default: '25.12.6'
+        type: string
+      immortalwrt_version:
+        description: 'ImmortalWrt 24.10.x 版本号（如 24.10.7）'
+        required: true
+        default: '24.10.7'
+        type: string
+      easytier_version:
+        description: 'EasyTier 核心版本（不带 v，留空则沿用插件仓库 version.mk）'
+        required: false
+        default: '2.7.0'
+        type: string
+      plugin_repo:
+        description: 'luci-app-easytier 源码仓库'
+        required: true
+        default: 'https://github.com/EasyTier/luci-app-easytier.git'
+        type: string
+      release_tag:
+        description: '发布 Release 标签（留空只上传 Artifacts，不发布 Release）'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: easytier-openwrt-build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TZ: Asia/Shanghai
+
+jobs:
+  prepare:
+    name: Prepare build matrix
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      count: ${{ steps.matrix.outputs.count }}
+    steps:
+      - id: matrix
+        env:
+          TARGETS: ${{ inputs.targets }}
+          ARCHS: ${{ inputs.archs }}
+          OW_VER: ${{ inputs.openwrt_version }}
+          IW_VER: ${{ inputs.immortalwrt_version }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+
+          # arch -> SDK 所在 target 子目录（同一 ARCH 只需一个提供该 ARCH SDK 的 target）
+          ARCH_TARGET = {
+              "x86_64":                  "x86/64",
+              "aarch64_generic":         "rockchip/armv8",
+              "aarch64_cortex-a53":      "mediatek/filogic",
+              "aarch64_cortex-a72":      "bcm27xx/bcm2712",
+              "arm_cortex-a7_neon-vfpv4":"sunxi/cortexa7",
+              "arm_cortex-a9_vfpv3-d16": "ipq40xx/generic",
+              "arm_cortex-a15_neon-vfpv4":"ipq806x/generic",
+              "arm_arm1176jzf-s_vfp":    "bcm27xx/bcm2708",
+              "mipsel_24kc":             "ramips/mt7621",
+              "mips_24kc":               "ath79/generic",
+          }
+
+          ow = os.environ["OW_VER"].strip()
+          iw = os.environ["IW_VER"].strip()
+          TARGETS = {
+              "ow25-apk": {
+                  "base": f"https://downloads.openwrt.org/releases/{ow}/targets/",
+                  "prefix": "openwrt-sdk-",
+                  "fmt": "apk",
+                  "distro": "OpenWrt",
+                  "release": ow,
+              },
+              "ow25-ipk": {
+                  "base": f"https://downloads.openwrt.org/releases/{ow}/targets/",
+                  "prefix": "openwrt-sdk-",
+                  "fmt": "ipk",
+                  "distro": "OpenWrt (opkg)",
+                  "release": ow,
+              },
+              "iw24-ipk": {
+                  "base": f"https://downloads.immortalwrt.org/releases/{iw}/targets/",
+                  "prefix": "immortalwrt-sdk-",
+                  "fmt": "ipk",
+                  "distro": "ImmortalWrt",
+                  "release": iw,
+              },
+              "iwsnap-apk": {
+                  "base": "https://downloads.immortalwrt.org/snapshots/targets/",
+                  "prefix": "immortalwrt-sdk-",
+                  "fmt": "apk",
+                  "distro": "ImmortalWrt",
+                  "release": "SNAPSHOT",
+              },
+          }
+
+          targets = [x.strip() for x in os.environ["TARGETS"].split(",") if x.strip()]
+          archs_in = os.environ["ARCHS"].strip()
+          archs = sorted(ARCH_TARGET) if archs_in == "all" else [x.strip() for x in archs_in.split(",") if x.strip()]
+
+          unknown_t = [t for t in targets if t not in TARGETS]
+          unknown_a = [a for a in archs if a not in ARCH_TARGET]
+          if unknown_t or unknown_a:
+              raise SystemExit(f"Unknown target(s): {unknown_t}, unknown arch(s): {unknown_a}")
+
+          include = []
+          for t in targets:
+              cfg = TARGETS[t]
+              for a in archs:
+                  include.append({
+                      "target": t,
+                      "arch": a,
+                      "subtarget": ARCH_TARGET[a],
+                      "base": cfg["base"],
+                      "prefix": cfg["prefix"],
+                      "fmt": cfg["fmt"],
+                      "distro": cfg["distro"],
+                      "release": cfg["release"],
+                  })
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("matrix=" + json.dumps({"include": include}, separators=(",", ":")) + "\n")
+              f.write(f"count={len(include)}\n")
+          print(f"Prepared {len(include)} build jobs")
+          PY
+
+  build:
+    name: ${{ matrix.distro }} ${{ matrix.release }} / ${{ matrix.arch }} (${{ matrix.fmt }})
+    needs: prepare
+    if: needs.prepare.outputs.count != '0'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zstd unzip zip
+
+      - name: Cache SDK archive
+        uses: actions/cache@v4
+        with:
+          path: sdk.tar.zst
+          key: sdk-${{ matrix.target }}-${{ matrix.subtarget }}-${{ matrix.release }}
+
+      - name: Download official SDK
+        env:
+          BASE_URL: ${{ matrix.base }}
+          SUBTARGET: ${{ matrix.subtarget }}
+          SDK_PREFIX: ${{ matrix.prefix }}
+        run: |
+          python3 - <<'PY'
+          import os, re, urllib.request
+          url = os.environ["BASE_URL"].rstrip("/") + "/" + os.environ["SUBTARGET"].strip("/") + "/"
+          prefix = os.environ["SDK_PREFIX"]
+          html = urllib.request.urlopen(url, timeout=60).read().decode("utf-8", "ignore")
+          names = re.findall(r'href="([^"]*sdk[^"]*\.tar\.zst)"', html)
+          names = [n for n in names if n.startswith(prefix)]
+          if not names:
+              raise SystemExit(f"No SDK found at {url}")
+          sdk = names[0]
+          print("Downloading:", url + sdk)
+          urllib.request.urlretrieve(url + sdk, "sdk.tar.zst")
+          PY
+          mkdir -p sdk
+          tar --zstd -xf sdk.tar.zst -C sdk --strip-components=1
+
+      - name: Fetch EasyTier LuCI package feed
+        env:
+          PLUGIN_REPO: ${{ inputs.plugin_repo }}
+          EASYTIER_VERSION: ${{ inputs.easytier_version }}
+        run: |
+          git clone --depth 1 "$PLUGIN_REPO" easytier-feed
+          if [ -n "$EASYTIER_VERSION" ]; then
+            sed -i "s/^EASYTIER_VERSION=.*/EASYTIER_VERSION=${EASYTIER_VERSION#v}/" easytier-feed/version.mk
+          fi
+          # 生成简体中文语言包（与主项目 build.yml 保持一致）
+          mkdir -p easytier-feed/luci-app-easytier/root/etc/uci-defaults
+          cat > easytier-feed/luci-app-easytier/root/etc/uci-defaults/luci-i18n-easytier-zh-cn <<'EOF'
+          #!/bin/sh
+          uci -q batch << EOI
+          set luci.languages.zh_cn='简体中文 (Simplified Chinese)'
+          commit luci
+          EOI
+          rm -f /tmp/luci-indexcache /tmp/luci-modulecache/*
+          exit 0
+          EOF
+          chmod +x easytier-feed/luci-app-easytier/root/etc/uci-defaults/luci-i18n-easytier-zh-cn
+
+      - name: Configure SDK feeds and package format
+        working-directory: sdk
+        env:
+          PKG_FMT: ${{ matrix.fmt }}
+        run: |
+          sed -i \
+            -e 's#https://git.openwrt.org/feed/#https://github.com/openwrt/#g' \
+            -e 's#https://git.openwrt.org/project/#https://github.com/openwrt/#g' \
+            feeds.conf.default
+          echo "src-link easytier $GITHUB_WORKSPACE/easytier-feed" >> feeds.conf.default
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          if [ -x ./scripts/config ]; then
+            if [ "$PKG_FMT" = "apk" ]; then
+              ./scripts/config -e USE_APK
+            else
+              ./scripts/config -d USE_APK
+            fi
+          elif [ "$PKG_FMT" = "apk" ]; then
+            sed -i 's/^# CONFIG_USE_APK is not set/CONFIG_USE_APK=y/' .config
+            grep -q '^CONFIG_USE_APK=y' .config || echo 'CONFIG_USE_APK=y' >> .config
+          else
+            sed -i 's/^CONFIG_USE_APK=y/# CONFIG_USE_APK is not set/' .config
+          fi
+          make defconfig
+          echo "--- package format ---"
+          grep -E '^(CONFIG_USE_APK|# CONFIG_USE_APK)' .config
+
+      - name: Build packages
+        working-directory: sdk
+        run: |
+          make -j"$(nproc)" V=s \
+            package/easytier/compile \
+            package/easytier-noweb/compile \
+            package/luci-app-easytier/compile
+
+      - name: Collect and package artifacts
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+          FMT: ${{ matrix.fmt }}
+          DISTRO: ${{ matrix.distro }}
+          RELEASE: ${{ matrix.release }}
+        run: |
+          mkdir -p out
+          find sdk/bin/packages -type f \( -name '*.apk' -o -name '*.ipk' \) -exec cp -f {} out/ \;
+          test -n "$(find out -maxdepth 1 -type f \( -name '*.apk' -o -name '*.ipk' \))" || { echo "No packages built!"; exit 1; }
+          PKG_VER="$(awk -F= '/^EASYTIER_VERSION=/{print $2}' easytier-feed/version.mk)"
+          cat > out/README_PACKAGE.md <<EOF
+          # EasyTier 安装包说明 / Package Guide
+
+          - 固件 / Firmware: ${DISTRO} ${RELEASE}
+          - 架构 / Architecture: ${ARCH}
+          - 包格式 / Format: ${FMT}
+          - EasyTier 版本 / Version: ${PKG_VER:-unknown}
+
+          ## 包含的包 / Packages
+          - \`easytier\`: 核心程序（含 easytier-core、easytier-cli、easytier-web）
+          - \`easytier-noweb\`: 核心程序（不含 Web 控制台，适合小容量设备）
+          - \`luci-app-easytier\`: LuCI 管理界面
+          - \`luci-i18n-easytier-zh-cn\`: 简体中文语言包
+
+          请按「核心包 → luci-app-easytier → 语言包」顺序安装，只装其中一个核心包。
+          Install one core package first, then luci-app-easytier, then the language package.
+
+          ## 安装方法 / Installation
+          EOF
+          if [ "$FMT" = "apk" ]; then
+            cat >> out/README_PACKAGE.md <<'EOF'
+          ```sh
+          apk add --allow-untrusted /tmp/easytier-*.apk
+          apk add --allow-untrusted /tmp/luci-app-easytier-*.apk
+          apk add --allow-untrusted /tmp/luci-i18n-easytier-zh-cn-*.apk
+          ```
+          EOF
+          else
+            cat >> out/README_PACKAGE.md <<'EOF'
+          ```sh
+          opkg update
+          opkg install /tmp/easytier_*.ipk
+          opkg install /tmp/luci-app-easytier_*.ipk
+          opkg install /tmp/luci-i18n-easytier-zh-cn_*.ipk
+          ```
+          EOF
+            if [ "$TARGET" = "ow25-ipk" ]; then
+              cat >> out/README_PACKAGE.md <<'EOF'
+
+          > 注意：OpenWrt 25.12 官方固件默认使用 apk，此 ipk 仅适用于关闭 USE_APK（使用 opkg）的自编译 OpenWrt 25.12 固件。
+          > Note: Official OpenWrt 25.12 firmware uses apk by default. These ipk files are only for self-built OpenWrt 25.12 firmware with USE_APK disabled (opkg).
+          EOF
+            fi
+          fi
+          cat >> out/README_PACKAGE.md <<'EOF'
+
+          ## 安装后 / After install
+          刷新 LuCI 或重新登录，进入 VPN → EasyTier 配置。
+          如提示缺少 TUN，请先安装 kmod-tun。
+          EOF
+          ZIP_NAME="EasyTier-${PKG_VER:-latest}-${TARGET}-${ARCH}-${FMT}.zip"
+          (cd out && zip -q -j "../$ZIP_NAME" *)
+          echo "ARTIFACT=$ZIP_NAME" >> "$GITHUB_ENV"
+          ls -lh out "$ZIP_NAME"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}-${{ matrix.arch }}
+          path: ${{ env.ARTIFACT }}
+          if-no-files-found: error
+
+  release:
+    name: Publish Release
+    needs: build
+    if: ${{ inputs.release_tag != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Publish
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag }}
+          name: EasyTier OpenWrt / ImmortalWrt ${{ inputs.release_tag }}
+          files: artifacts/*.zip
+          body: |
+            ## EasyTier OpenWrt / ImmortalWrt 插件包
+
+            - `ow25-apk`: OpenWrt 25.12+ 官方固件（apk）
+            - `ow25-ipk`: OpenWrt 25.12 自编译 opkg 版固件（ipk，官方固件请勿使用）
+            - `iw24-ipk`: ImmortalWrt 24.10（ipk）
+            - `iwsnap-apk`: ImmortalWrt SNAPSHOT / master（apk）
+
+            每个压缩包内含对应架构的说明文件 `README_PACKAGE.md`。
+            安装前请确认设备架构（`opkg print-architecture` 或 `apk print-architecture`），不要混用 apk 与 ipk。

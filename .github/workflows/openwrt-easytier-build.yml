@@ -220,17 +220,17 @@ jobs:
           echo "src-link easytier $GITHUB_WORKSPACE/easytier-feed" >> feeds.conf.default
           ./scripts/feeds update -a
           ./scripts/feeds install -a
-          if [ -x ./scripts/config ]; then
-            if [ "$PKG_FMT" = "apk" ]; then
-              ./scripts/config -e USE_APK
-            else
-              ./scripts/config -d USE_APK
-            fi
-          elif [ "$PKG_FMT" = "apk" ]; then
+          if [ "$PKG_FMT" = "apk" ]; then
             sed -i 's/^# CONFIG_USE_APK is not set/CONFIG_USE_APK=y/' .config
-            grep -q '^CONFIG_USE_APK=y' .config || echo 'CONFIG_USE_APK=y' >> .config
+            if ! grep -q '^CONFIG_USE_APK=y' .config; then
+              sed -i '/^CONFIG_USE_APK=/d' .config
+              echo 'CONFIG_USE_APK=y' >> .config
+            fi
           else
             sed -i 's/^CONFIG_USE_APK=y/# CONFIG_USE_APK is not set/' .config
+            if ! grep -q '^# CONFIG_USE_APK is not set' .config; then
+              echo '# CONFIG_USE_APK is not set' >> .config
+            fi
           fi
           make defconfig
           echo "--- package format ---"
